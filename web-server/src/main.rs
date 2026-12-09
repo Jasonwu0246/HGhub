@@ -8,6 +8,9 @@
 #[path = "../../src-tauri/src/api.rs"]
 #[allow(dead_code)]
 mod api;
+#[path = "../../src-tauri/src/edge_crypto.rs"]
+#[allow(dead_code)]
+mod edge_crypto;
 #[path = "../../src-tauri/src/lines.rs"]
 #[allow(dead_code)]
 mod lines;

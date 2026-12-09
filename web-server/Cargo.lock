@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "hghub-web"
-version = "1.2.1"
+version = "1.2.3"
 dependencies = [
  "aes",
  "argon2",
@@ -478,6 +478,7 @@ dependencies = [
  "percent-encoding",
  "rand 0.8.8",
  "reqwest",
+ "ring",
  "rpassword",
  "serde",
  "serde_json",

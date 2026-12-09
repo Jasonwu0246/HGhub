@@ -59,11 +59,12 @@ pub fn normalize_base(raw: &str) -> Option<String> {
 }
 
 /// 远端发布页只提供游客镜像，不能扩展账号密码的信任范围。
+/// 2026-11-27：`huangguoai.ai` 已调整为静态地址导航页，不再提供业务接口。
 pub fn trusted_auth_origin(origin: &str) -> bool {
-    matches!(origin, "https://huangguoai.com" | "https://huangguoai.ai")
+    origin == "https://huangguoai.com"
 }
 
-/// 启动时读回上次选择的线路（文件不存在 / 内容坏了就保持默认）。
+/// 启动时读回上次选择的线路（文件不存在 / 内容坏了 / 旧导航域名就保持默认主站）。
 pub fn bind_base(dir: &std::path::Path) {
     network_policy::bind_security(dir);
     let path = dir.join("line.json");
@@ -73,6 +74,7 @@ pub fn bind_base(dir: &std::path::Path) {
                 .get("base")
                 .and_then(|x| x.as_str())
                 .and_then(normalize_base)
+                .filter(|u| u != "https://huangguoai.ai")
             {
                 if let Ok(mut cur) = BASE.write() {
                     *cur = next;
@@ -97,6 +99,7 @@ pub fn set_base(url: &str) -> Result<String, String> {
         let _ = std::fs::write(path, json!({ "base": next }).to_string());
     }
     if previous != next {
+        refresh_client();
         crate::playback_log::record(
             "line.changed",
             json!({
@@ -120,12 +123,126 @@ fn proxy_override() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 按**当前**系统代理设置新建一个客户端。
-///
-/// 注意：reqwest 的 `system-proxy` 只在构建时读一次注册表 / 环境变量。代理软件被关掉后，
-/// 旧客户端仍会往 `127.0.0.1:7897` 建隧道，症状是满屏 `tunnel error: failed to create
-/// underlying connection`（浏览器却是通的，因为它每次都重读系统代理）。所以这里允许重建。
-fn build_client(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client, String> {
+/// 解析 Windows 注册表 `ProxyServer` 字符串（支持 `127.0.0.1:7890`、`http://...`、`http=...;https=...`）。
+fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let picked = if trimmed.contains('=') {
+        let mut by_proto: Vec<(&str, &str)> = Vec::new();
+        for part in trimmed.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                if !k.is_empty() && !v.is_empty() {
+                    by_proto.push((k, v));
+                }
+            }
+        }
+        ["https", "http", "socks"]
+            .into_iter()
+            .find_map(|proto| {
+                by_proto
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(proto))
+                    .map(|(_, v)| *v)
+            })?
+    } else {
+        trimmed.split(';').next().map(str::trim).filter(|s| !s.is_empty())?
+    };
+    if picked.contains("://") {
+        Some(picked.to_string())
+    } else {
+        Some(format!("http://{picked}"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_registry_proxy() -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        .ok()?;
+    let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return None;
+    }
+    let server: String = key.get_value("ProxyServer").unwrap_or_default();
+    parse_windows_proxy_server(&server)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_registry_proxy() -> Option<String> {
+    None
+}
+
+enum ProxyMode {
+    Direct,
+    Explicit(String),
+    #[cfg(not(target_os = "windows"))]
+    SystemEnv,
+}
+
+fn effective_proxy_mode(force_direct: bool) -> ProxyMode {
+    if force_direct {
+        return ProxyMode::Direct;
+    }
+    if let Some(p) = proxy_override() {
+        return ProxyMode::Explicit(p);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Windows 下严格以系统代理开关（ProxyEnable）为准，屏蔽残留用户环境变量 HTTP_PROXY/HTTPS_PROXY
+        match windows_registry_proxy() {
+            Some(p) => ProxyMode::Explicit(p),
+            None => ProxyMode::Direct,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ProxyMode::SystemEnv
+    }
+}
+
+/// 是否处于代理环境。
+fn has_active_proxy() -> bool {
+    match effective_proxy_mode(false) {
+        ProxyMode::Direct => false,
+        ProxyMode::Explicit(_) => true,
+        #[cfg(not(target_os = "windows"))]
+        ProxyMode::SystemEnv => {
+            for name in [
+                "HTTPS_PROXY",
+                "https_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
+                if std::env::var(name)
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// 可在大陆网络直接访问的域名（若本地代理失效或节点异常，应允许降级直连）。
+fn is_direct_friendly_host(host: &str) -> bool {
+    !host.eq_ignore_ascii_case("huangguoai.com")
+        && !host.eq_ignore_ascii_case("huangguoai.ai")
+        && !host.eq_ignore_ascii_case("api.github.com")
+}
+
+/// 按**当前**代理模式新建客户端。
+fn build_client(host: &str, addrs: &[SocketAddr], force_direct: bool) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent(UA)
         .timeout(Duration::from_secs(20))
@@ -138,10 +255,18 @@ fn build_client(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client, Str
     if !addrs.is_empty() {
         builder = builder.resolve_to_addrs(host, addrs);
     }
-    if let Some(p) = proxy_override() {
-        // 错误信息不能含原始代理 URL（其中可能有用户名/密码）。
-        let proxy = reqwest::Proxy::all(&p).map_err(|_| "HGHUB_PROXY 配置无效（已隐藏原始值）")?;
-        builder = builder.proxy(proxy);
+    match effective_proxy_mode(force_direct) {
+        ProxyMode::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyMode::Explicit(p) => {
+            // 错误信息不能含原始代理 URL（其中可能有用户名/密码）。
+            let proxy =
+                reqwest::Proxy::all(&p).map_err(|_| "代理配置无效（已隐藏原始值）")?;
+            builder = builder.no_proxy().proxy(proxy);
+        }
+        #[cfg(not(target_os = "windows"))]
+        ProxyMode::SystemEnv => {}
     }
     builder
         .build()
@@ -159,26 +284,29 @@ fn cached_client(cache: &ClientCache, key: &str, now: Instant) -> Option<Arc<req
         .map(|(_, http)| http.clone())
 }
 
-/// 缓存按模式、主机和端口隔离；有效期内仅复用已经检查并固定地址的客户端。
-/// 到期后重新检查全部 DNS 答案，不使用旧连接绕过新的目标检查。
-async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Client>), String> {
+/// 缓存按模式、是否直连、主机和端口隔离；有效期内仅复用已经检查并固定地址的客户端。
+async fn client_for_mode(
+    raw: &str,
+    force_direct: bool,
+) -> Result<(url::Url, Arc<reqwest::Client>), String> {
     let strict = network_policy::strict_security();
     let target = network_policy::parse_target_with_mode(raw, strict)?;
     let host = target.host_str().ok_or("目标缺少主机名")?;
     let port = target.port_or_known_default().ok_or("目标端口无效")?;
-    let key = format!("{strict}:{host}:{port}");
+    let proxied = !force_direct && has_active_proxy();
+    let key = format!("{strict}:{force_direct}:{proxied}:{host}:{port}");
     {
         let cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
         if let Some(http) = cached_client(&cache, &key, Instant::now()) {
             return Ok((target, http));
         }
     }
-    let addrs = if strict {
+    let addrs = if strict && (force_direct || !proxied) {
         network_policy::resolve_target(&target, strict).await?
     } else {
         Vec::new()
     };
-    let http = Arc::new(build_client(host, &addrs)?);
+    let http = Arc::new(build_client(host, &addrs, force_direct)?);
     let now = Instant::now();
     let mut cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
     // 同时到达的请求可能已完成解析；不延长已有结果的有效期。
@@ -197,14 +325,15 @@ pub fn refresh_client() {
     if let Ok(mut cache) = CLIENTS.lock() {
         cache.clear();
     }
+    crate::edge_crypto::clear_sessions();
 }
 
-/// 不可信 GET 的统一入口；自动重定向被关闭，每一跳重新检查 URL、DNS 并固定解析地址。
-pub async fn get(
+async fn get_with_mode(
     raw: &str,
     timeout: Duration,
     accept: Option<&str>,
     referer: Option<&str>,
+    force_direct: bool,
 ) -> Result<reqwest::Response, String> {
     tokio::time::timeout(timeout, async {
         let policy_error = |phase: &str, error: String| {
@@ -214,7 +343,9 @@ pub async fn get(
         let mut next = network_policy::parse_target(raw).map_err(|e| policy_error("parse", e))?;
         for hop in 0..=5 {
             let resolving = Instant::now();
-            let (target, http) = client_for(next.as_str()).await.map_err(|e| policy_error("dns_or_client", e))?;
+            let (target, http) = client_for_mode(next.as_str(), force_direct)
+                .await
+                .map_err(|e| policy_error("dns_or_client", e))?;
             crate::playback_log::record("network.target_ready", json!({"resource": crate::playback_log::resource_id(raw), "target_resource": crate::playback_log::resource_id(target.as_str()), "dns_or_client_ms": resolving.elapsed().as_millis() as u64, "hop": hop}));
             let mut request = http.get(target.clone()).timeout(timeout);
             if let Some(value) = accept {
@@ -242,6 +373,49 @@ pub async fn get(
     })
     .await
     .map_err(|_| "请求超时".to_string())?
+}
+
+/// 不可信 GET 的统一入口；若开启代理遇到死隧道或镜像友好站点失败，自动回退纯直连一次。
+pub async fn get(
+    raw: &str,
+    timeout: Duration,
+    accept: Option<&str>,
+    referer: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    let first = get_with_mode(raw, timeout, accept, referer, false).await;
+    if !has_active_proxy() {
+        return first;
+    }
+    let host = url::Url::parse(raw)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    let should_retry_direct = match &first {
+        Ok(resp) => matches!(resp.status().as_u16(), 502 | 504) && is_direct_friendly_host(&host),
+        Err(e) => is_proxy_error(e) || is_direct_friendly_host(&host),
+    };
+    if should_retry_direct {
+        if let Ok(resp) = get_with_mode(raw, timeout, accept, referer, true).await {
+            return Ok(resp);
+        }
+    }
+    first
+}
+
+/// 优先纯直连抓取（适用于地址发布页与镜像清单）；直连失败且存在可用代理时再走代理。
+pub async fn get_direct_first(raw: &str, timeout: Duration) -> Result<reqwest::Response, String> {
+    let direct = get_with_mode(raw, timeout, None, None, true).await;
+    if let Ok(resp) = &direct {
+        if resp.status().is_success() {
+            return direct;
+        }
+    }
+    if has_active_proxy() {
+        if let Ok(proxied) = get_with_mode(raw, timeout, None, None, false).await {
+            return Ok(proxied);
+        }
+    }
+    direct
 }
 
 /// 只返回代理的协议/主机/端口；解析失败时隐藏整个值，绝不回传认证或查询参数。
@@ -308,7 +482,29 @@ pub fn err_text(e: &reqwest::Error) -> String {
         }
         src = s.source();
     }
-    out
+    with_hint(out)
+}
+
+/// 连接层失败时补一句能直接照做的下一步。
+///
+/// 反馈里最常见的是「固定线路在大陆网络不可达（被重置 / 超时）」，而固定线路
+/// 又不能被镜像替代（镜像只允许游客，见 [`trusted_auth_origin`]），所以必须
+/// 把「开代理」或「换线路」这两条出路直接写进错误里，而不是丢一串英文异常。
+fn with_hint(msg: String) -> String {
+    let lower = msg.to_ascii_lowercase();
+    let connect_failed = lower.contains("tcp connect error")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("operation timed out")
+        || lower.contains("os error 54")
+        || lower.contains("os error 60")
+        || lower.contains("error sending request")
+        || lower.contains("dns error");
+    if connect_failed && !msg.contains("请确认代理") {
+        format!("{msg}（请确认代理已生效；也可在 设置 → 线路 中刷新并切换可用线路）")
+    } else {
+        msg
+    }
 }
 
 fn dns_summary(addrs: impl IntoIterator<Item = SocketAddr>) -> Value {
@@ -361,12 +557,19 @@ pub async fn diagnose() -> Value {
             "ms": started.elapsed().as_millis() as u64,
         }),
     };
+    let api = match crate::lines::probe_api(&cur).await {
+        Ok(ms) => json!({ "ok": true, "ms": ms }),
+        Err((status, err)) => json!({ "ok": false, "status": status, "error": err }),
+    };
 
     json!({
         "base": cur,
         "host": host,
         "dns": dns,
         "http": http,
+        "api": api,
+        "proxy_active": has_active_proxy(),
+        "windows_registry_proxy": windows_registry_proxy().map(|p| redact_proxy(&p)),
         "env": {
             "HTTP_PROXY": std::env::var("HTTP_PROXY").ok().map(|p| redact_proxy(&p)),
             "HTTPS_PROXY": std::env::var("HTTPS_PROXY").ok().map(|p| redact_proxy(&p)),
@@ -452,6 +655,7 @@ fn edge_operation(path: &str) -> &'static str {
 }
 
 /// 仅无请求体、无凭据的逻辑 GET 可以迁移网关；信封本身仍使用 POST。
+#[cfg(test)]
 fn edge_redirect_target(
     current: &url::Url,
     status: u16,
@@ -464,7 +668,113 @@ fn edge_redirect_target(
     network_policy::redirect_target(current, location)
 }
 
-/// 业务请求：走边缘信封。
+pub struct RawHttpMeta {
+    pub status: u16,
+    pub headers_ms: u64,
+    pub target_host: String,
+    pub response_kind: &'static str,
+    pub gateway: &'static str,
+}
+
+pub struct RawHttpResponse {
+    pub meta: RawHttpMeta,
+    pub text: String,
+}
+
+async fn post_json_raw_with_mode(
+    url: &str,
+    timeout: Duration,
+    body: &Value,
+    extra_headers: &[(&str, &str)],
+    referer: &str,
+    force_direct: bool,
+) -> Result<RawHttpResponse, String> {
+    tokio::time::timeout(timeout, async {
+        let started = Instant::now();
+        let target_url = network_policy::parse_target(url)?;
+        let (target, client) = client_for_mode(target_url.as_str(), force_direct).await?;
+        let target_host = target.host_str().unwrap_or("").to_string();
+        let mut req = client
+            .post(target)
+            .timeout(timeout)
+            .header("Accept", "application/json")
+            .header("Referer", referer)
+            .json(body);
+        for (k, v) in extra_headers {
+            req = req.header(*k, *v);
+        }
+        let resp = req.send().await.map_err(|e| err_text(&e))?;
+        let status = resp.status();
+        let headers_ms = started.elapsed().as_millis() as u64;
+        if status.is_redirection() {
+            return Err("业务接口重定向已拒绝".into());
+        }
+        let ctype = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let response_kind = if ctype.contains("json") {
+            "json"
+        } else if ctype.contains("html") {
+            "html"
+        } else {
+            "other"
+        };
+        let gateway = if resp.headers().contains_key("x-amz-cf-id") {
+            "cloudfront"
+        } else if resp.headers().contains_key("cf-ray") {
+            "cloudflare"
+        } else {
+            "other"
+        };
+        let text = resp.text().await.map_err(|e| err_text(&e))?;
+        Ok(RawHttpResponse {
+            meta: RawHttpMeta {
+                status: status.as_u16(),
+                headers_ms,
+                target_host,
+                response_kind,
+                gateway,
+            },
+            text,
+        })
+    })
+    .await
+    .map_err(|_| "请求超时".to_string())?
+}
+
+/// 发送 JSON POST 至边缘网关端点（代理失败或镜像友好站点异常时自动回退纯直连一次）。
+pub async fn post_json_raw(
+    url: &str,
+    timeout: Duration,
+    body: &Value,
+    extra_headers: &[(&str, &str)],
+    referer: &str,
+) -> Result<RawHttpResponse, String> {
+    let first = post_json_raw_with_mode(url, timeout, body, extra_headers, referer, false).await;
+    if !has_active_proxy() {
+        return first;
+    }
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    let should_retry_direct = match &first {
+        Ok(r) => matches!(r.meta.status, 502 | 504) && is_direct_friendly_host(&host),
+        Err(e) => is_proxy_error(e) || is_direct_friendly_host(&host),
+    };
+    if should_retry_direct {
+        if let Ok(ok_resp) =
+            post_json_raw_with_mode(url, timeout, body, extra_headers, referer, true).await
+        {
+            return Ok(ok_resp);
+        }
+    }
+    first
+}
+
+/// 业务请求：走 `dx150-edge-v1` 分域加密网关（兼容 `public` 快速 JSON 通道）。
 pub async fn edge(
     origin: &str,
     method: &str,
@@ -481,7 +791,7 @@ pub async fn edge(
             ))
         && !trusted_auth_origin(&cur)
     {
-        return Err("镜像线路仅供游客浏览；登录/注册请切换到固定线路".into());
+        return Err("镜像线路仅供游客浏览；登录/注册请切换到固定线路（固定线路在大陆网络需使用代理）".into());
     }
     let (encoded, ctype) = match &body {
         Some(v) => (
@@ -490,16 +800,9 @@ pub async fn edge(
         ),
         None => (String::new(), ""),
     };
-    let envelope = json!({
-        "method": method,
-        "path": path,
-        "body": encoded,
-        "content_type": ctype,
-    });
 
-    let url = format!("{cur}/api/edge/request");
-    let referer = format!("{cur}/");
     let token = token.map(|s| s.to_string());
+    let scope = crate::edge_crypto::route_scope(method, path);
 
     static NEXT_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let request = NEXT_EDGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -510,81 +813,69 @@ pub async fn edge(
         .to_string();
     let operation = edge_operation(path);
     let mut attempt = 0;
-    let guest_get = method.eq_ignore_ascii_case("GET") && body.is_none() && token.is_none();
     // 取播放地址的 POST 没有副作用，和 GET 一样允许重试
     let can_retry = (method.eq_ignore_ascii_case("GET") && body.is_none())
         || (method.eq_ignore_ascii_case("POST") && operation == "play");
     let value = with_retry(can_retry, || {
         attempt += 1;
         let attempt = attempt;
-        let envelope = envelope.clone();
         let token = token.clone();
-        let url = url.clone();
-        let referer = referer.clone();
         let line_host = line_host.clone();
+        let cur = cur.clone();
+        let encoded = encoded.clone();
         async move {
             let started = Instant::now();
-            crate::playback_log::record("api.begin", json!({"request": request, "attempt": attempt, "operation": operation, "method": method, "line_host": line_host}));
+            crate::playback_log::record("api.begin", json!({"request": request, "attempt": attempt, "operation": operation, "scope": scope.as_str(), "method": method, "line_host": line_host}));
             let mut status_code = None;
             let mut headers_ms = None;
             let mut target_host = line_host.clone();
             let mut response_kind = "unknown";
             let mut gateway = "other";
             let result = async {
-                let mut next = network_policy::parse_target(&url)?;
-                for hop in 0..=5 {
-                    let (target, client) = client_for(next.as_str()).await?;
-                    target_host = target.host_str().unwrap_or("").to_string();
-                    let mut req = client
-                        .post(target.clone())
-                        .header("Accept", "application/json")
-                        .header("Referer", &referer)
-                        .json(&envelope);
-                    if let Some(t) = token.as_deref() {
-                        if !t.is_empty() {
-                            req = req.header("Authorization", format!("Bearer {t}"));
-                        }
-                    }
-                    let resp = req.send().await.map_err(|e| err_text(&e))?;
-                    let status = resp.status();
-                    status_code = Some(status.as_u16());
-                    headers_ms = Some(started.elapsed().as_millis() as u64);
-                    let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-                    response_kind = if ctype.contains("json") { "json" } else if ctype.contains("html") { "html" } else { "other" };
-                    gateway = if resp.headers().contains_key("x-amz-cf-id") { "cloudfront" } else if resp.headers().contains_key("cf-ray") { "cloudflare" } else { "other" };
-                    // 逐跳重建并检查客户端；不自动把信封 POST 改成无信封 GET。
-                    if status.is_redirection() {
-                        if hop == 5 {
-                            return Err("重定向次数超过限制".into());
-                        }
-                        let location = resp
-                            .headers()
-                            .get(reqwest::header::LOCATION)
-                            .and_then(|h| h.to_str().ok())
-                            .ok_or("重定向缺少有效 Location")?;
-                        next = edge_redirect_target(&target, status.as_u16(), location, guest_get)?;
-                        continue;
-                    }
-                    let text = resp.text().await.map_err(|e| err_text(&e))?;
-                    if status.as_u16() == 401 || status.as_u16() == 403 {
-                        return Err("401".to_string());
-                    }
-                    if !status.is_success() {
-                        return Err(format!(
-                            "HTTP {status}: {}",
-                            text.chars().take(160).collect::<String>()
-                        ));
-                    }
-                    if text.trim().is_empty() {
-                        return Ok(Value::Null);
-                    }
-                    return serde_json::from_str::<Value>(&text)
-                        .map_err(|e| format!("{e}: {}", text.chars().take(160).collect::<String>()));
+                let resp = crate::edge_crypto::send(
+                    &cur,
+                    scope,
+                    method,
+                    path,
+                    &encoded,
+                    ctype,
+                    token.as_deref(),
+                )
+                .await?;
+                status_code = Some(resp.status);
+                headers_ms = Some(resp.meta.headers_ms);
+                target_host = resp.meta.target_host;
+                response_kind = resp.meta.response_kind;
+                gateway = resp.meta.gateway;
+
+                if resp.status == 401 || resp.status == 403 {
+                    return Err("401".to_string());
                 }
-                Err("重定向次数超过限制".into())
-            }.await;
+                if resp.status == 410 {
+                    if let Some(msg) = serde_json::from_str::<Value>(&resp.body)
+                        .ok()
+                        .and_then(|v| v.get("msg").and_then(|m| m.as_str()).map(str::to_owned))
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        return Err(msg);
+                    }
+                }
+                if !(200..300).contains(&resp.status) {
+                    return Err(format!(
+                        "HTTP {}: {}",
+                        resp.status,
+                        resp.body.chars().take(160).collect::<String>()
+                    ));
+                }
+                if resp.body.trim().is_empty() {
+                    return Ok(Value::Null);
+                }
+                serde_json::from_str::<Value>(&resp.body)
+                    .map_err(|e| format!("{e}: {}", resp.body.chars().take(160).collect::<String>()))
+            }
+            .await;
             crate::playback_log::record("api.end", json!({
-                "request": request, "attempt": attempt, "operation": operation, "method": method,
+                "request": request, "attempt": attempt, "operation": operation, "scope": scope.as_str(), "method": method,
                 "line_host": line_host, "target_host": target_host, "status": status_code,
                 "headers_ms": headers_ms, "elapsed_ms": started.elapsed().as_millis() as u64,
                 "response_kind": response_kind, "gateway": gateway,
@@ -791,6 +1082,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_windows_proxy_server_formats() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http://127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891").as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(parse_windows_proxy_server("   "), None);
+    }
+
+    #[test]
     fn proxy_credentials_and_query_are_redacted() {
         assert_eq!(
             redact_proxy("http://alice:p%40ss@127.0.0.1:7897/path?token=secret#hidden"),
@@ -822,7 +1130,7 @@ mod tests {
             assert_eq!(normalize_base(raw), None, "{raw}");
         }
         assert!(trusted_auth_origin(DEFAULT_BASE));
-        assert!(trusted_auth_origin("https://huangguoai.ai"));
+        assert!(!trusted_auth_origin("https://huangguoai.ai"));
         assert!(!trusted_auth_origin("https://mirror.example"));
         assert!(!trusted_auth_origin("https://huangguoai.com.evil.example"));
     }

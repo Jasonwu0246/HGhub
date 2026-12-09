@@ -1,6 +1,6 @@
 [package]
 name = "huangguo-client"
-version = "1.2.1"
+version = "1.2.3"
 description = "HGhub · 黄果短剧客户端"
 authors = ["HGhub"]
 license = "PolyForm-Noncommercial-1.0.0"
@@ -44,6 +44,9 @@ url = "2"
 
 # macOS 红绿灯垂直居中需要读取 AppKit 按钮尺寸（见 src/macos_titlebar.rs）。
 # 三者均已是 tao/wry 的间接依赖，版本与 Cargo.lock 一致；只开启用到的 feature。
+# dx150-edge-v1 加密网关（ECDH P-256 + HKDF + AES-256-GCM），移植自 Kepler16f/HGhub v1.2.3
+ring = "0.17"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
@@ -63,3 +66,7 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# 读注册表里的系统代理设置（网络修复依赖）
+winreg = "0.56"

@@ -1,6 +1,6 @@
 [package]
 name = "hghub-web"
-version = "1.2.1"
+version = "1.2.3"
 description = "HGhub 网页版服务：复用 src-tauri 的 Rust 核心，经 HTTP 提供给浏览器（iOS Safari）"
 license = "PolyForm-Noncommercial-1.0.0"
 edition = "2021"
@@ -32,6 +32,7 @@ base64 = "0.22"
 percent-encoding = "2"
 once_cell = "1"
 url = "2"
+ring = "0.17"
 
 # HTTP 服务
 axum = { version = "0.8", features = ["form", "json", "query"] }
