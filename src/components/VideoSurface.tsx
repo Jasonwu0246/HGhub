@@ -192,8 +192,9 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         preferManagedMediaSource: false,
         autoStartLoad: false,
         lowLatencyMode: false,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
+        /* 网页版要隔着远程服务器取流，多缓冲一些更扛网络抖动；原生 App 保持原值 */
+        maxBufferLength: import.meta.env.VITE_WEB ? 60 : 30,
+        maxMaxBufferLength: import.meta.env.VITE_WEB ? 120 : 60,
         backBufferLength: 30,
         maxBufferHole: 0.5,
         highBufferWatchdogPeriod: 2,

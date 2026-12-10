@@ -36,6 +36,7 @@ mod session;
 mod auth;
 mod download;
 mod prefetch;
+mod stats;
 
 use axum::{
     body::{Body, Bytes},
@@ -60,6 +61,7 @@ pub struct App {
     auth: auth::Auth,
     downloads: Arc<download::Downloads>,
     prefetch: Arc<prefetch::Prefetch>,
+    stats: stats::Stats,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -99,7 +101,7 @@ async fn main() {
     playback_log::bind(&data_dir);
     let downloads = Arc::new(download::Downloads::new(&data_dir));
     let prefetch = Arc::new(prefetch::Prefetch::new(&data_dir));
-    let app = Arc::new(App { api: api::Api::new(), data_dir: data_dir.clone(), auth, downloads, prefetch });
+    let app = Arc::new(App { api: api::Api::new(), data_dir: data_dir.clone(), auth, downloads, prefetch, stats: stats::Stats::new() });
     app.api.session.bind(data_dir.clone());
 
     let index = static_dir.join("index.html");
@@ -109,6 +111,7 @@ async fn main() {
         .route("/api/invoke/{cmd}", post(invoke))
         .route("/media/{kind}", get(media_proxy))
         .route("/api/prefetch", post(prefetch_start))
+        .route("/api/media-stats", get(media_stats))
         .route("/api/download/start", post(download_start))
         .route("/api/download/status/{job}", get(download_status))
         .route("/download/{job}", get(download_file))
@@ -234,11 +237,23 @@ async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 
 async fn media_proxy(State(app): State<Arc<App>>, Path(kind): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
     let query = query.unwrap_or_default();
-    // 下一集预取命中：直接回缓存（带 Range 的请求照常走上游，保证分段语义正确）
+    let t0 = std::time::Instant::now();
+    // 缓存（下一集预取 / 边播边预读）命中：直接给；正在后台取的等它取完。带 Range 的请求照常走上游
     if headers.get(header::RANGE).is_none() {
-        if let Some((body, ctype)) = app.prefetch.get(&kind, &query) {
+        if let Some((body, ctype)) = app.prefetch.get_or_wait(&kind, &query).await {
+            let ms = t0.elapsed().as_millis() as u64;
+            app.stats.record(&kind, ms, body.len(), true, true);
+            app.prefetch.register_playlist(&body);
+            if kind == "seg" {
+                app.prefetch.read_ahead(&query);
+            }
             return (
-                [(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-store".to_string()), (header::HeaderName::from_static("x-hg-prefetch"), "hit".to_string())],
+                [
+                    (header::CONTENT_TYPE, ctype),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                    (header::HeaderName::from_static("x-hg-prefetch"), "hit".to_string()),
+                    (header::HeaderName::from_static("server-timing"), format!("cache;desc=\"hit\";dur={ms}")),
+                ],
                 body,
             )
                 .into_response();
@@ -246,7 +261,25 @@ async fn media_proxy(State(app): State<Arc<App>>, Path(kind): Path<String>, RawQ
     }
     let path = format!("/{kind}");
     let resp = media::handle(&path, &query, MEDIA_PREFIX).await;
-    resp.map(Body::from)
+    let ms = t0.elapsed().as_millis() as u64;
+    let ok = resp.status().is_success();
+    app.stats.record(&kind, ms, resp.body().len(), false, ok);
+    if ok {
+        app.prefetch.register_playlist(resp.body());
+        if kind == "seg" {
+            app.prefetch.read_ahead(&query);
+        }
+    }
+    let mut out = resp.map(Body::from);
+    if let Ok(v) = format!("upstream;dur={ms}").parse() {
+        out.headers_mut().insert(header::HeaderName::from_static("server-timing"), v);
+    }
+    out
+}
+
+/// 媒体请求测速汇总（最近 500 次）
+async fn media_stats(State(app): State<Arc<App>>) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(app.stats.summary())).into_response()
 }
 
 #[derive(serde::Deserialize)]

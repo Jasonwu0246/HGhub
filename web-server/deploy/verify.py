@@ -163,5 +163,12 @@ if WANT_MERGE:
                 mark("每集一个章节", len(chs) == len(eps2), f"{len(chs)} 个")
             shutil.rmtree(tmp, ignore_errors=True)
 
+s, _, b = req("/api/media-stats")
+if s == 200:
+    st = json.loads(b or b"{}")
+    print(f"== 媒体测速：分片 {st.get('视频分片数')} 个，缓存命中率 {st.get('缓存命中率')}，"
+          f"上游取一段 p50 {st.get('未命中_上游耗时_ms', {}).get('p50')}ms / p90 {st.get('未命中_上游耗时_ms', {}).get('p90')}ms，"
+          f"上游速度 p50 {st.get('未命中_上游速度_Mbps', {}).get('p50')}Mbps")
+
 print(f"== 结果：{sum(results)}/{len(results)} 通过" + ("，全部通过" if all(results) else "，有失败项"))
 sys.exit(0 if all(results) else 1)
