@@ -35,6 +35,7 @@ mod session;
 
 mod auth;
 mod download;
+mod prefetch;
 
 use axum::{
     body::{Body, Bytes},
@@ -58,6 +59,7 @@ pub struct App {
     data_dir: PathBuf,
     auth: auth::Auth,
     downloads: Arc<download::Downloads>,
+    prefetch: Arc<prefetch::Prefetch>,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -96,7 +98,8 @@ async fn main() {
     net::bind_base(&data_dir);
     playback_log::bind(&data_dir);
     let downloads = Arc::new(download::Downloads::new(&data_dir));
-    let app = Arc::new(App { api: api::Api::new(), data_dir: data_dir.clone(), auth, downloads });
+    let prefetch = Arc::new(prefetch::Prefetch::new(&data_dir));
+    let app = Arc::new(App { api: api::Api::new(), data_dir: data_dir.clone(), auth, downloads, prefetch });
     app.api.session.bind(data_dir.clone());
 
     let index = static_dir.join("index.html");
@@ -105,6 +108,7 @@ async fn main() {
     let gated = Router::new()
         .route("/api/invoke/{cmd}", post(invoke))
         .route("/media/{kind}", get(media_proxy))
+        .route("/api/prefetch", post(prefetch_start))
         .route("/api/download/start", post(download_start))
         .route("/api/download/status/{job}", get(download_status))
         .route("/download/{job}", get(download_file))
@@ -228,10 +232,35 @@ async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 
 /* ───────────────────────── 媒体代理（替代 hg:// 协议） ───────────────────────── */
 
-async fn media_proxy(Path(kind): Path<String>, RawQuery(query): RawQuery) -> Response {
+async fn media_proxy(State(app): State<Arc<App>>, Path(kind): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
+    let query = query.unwrap_or_default();
+    // 下一集预取命中：直接回缓存（带 Range 的请求照常走上游，保证分段语义正确）
+    if headers.get(header::RANGE).is_none() {
+        if let Some((body, ctype)) = app.prefetch.get(&kind, &query) {
+            return (
+                [(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-store".to_string()), (header::HeaderName::from_static("x-hg-prefetch"), "hit".to_string())],
+                body,
+            )
+                .into_response();
+        }
+    }
     let path = format!("/{kind}");
-    let resp = media::handle(&path, query.as_deref().unwrap_or(""), MEDIA_PREFIX).await;
+    let resp = media::handle(&path, &query, MEDIA_PREFIX).await;
     resp.map(Body::from)
+}
+
+#[derive(serde::Deserialize)]
+struct PrefetchReq {
+    u: String,
+}
+
+/// 网页版逐集模式：后台预取下一集开头（清单 + Key + 约 20 秒分片）
+async fn prefetch_start(State(app): State<Arc<App>>, Json(r): Json<PrefetchReq>) -> Response {
+    if !(r.u.starts_with("https://") || r.u.starts_with("http://")) {
+        return err_response("地址无效".into());
+    }
+    let state = app.prefetch.spawn(r.u);
+    (StatusCode::ACCEPTED, Json(json!({ "state": state }))).into_response()
 }
 
 /* ───────────────────────── 下载本集 ───────────────────────── */

@@ -11,8 +11,7 @@ import { ArticlePanel, CommentsPanel, EpisodesPanel } from "./Panels";
 import { setBackHandler } from "../back";
 import {
   IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
-  ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
-} from "../icons";
+  ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute, ILayers } from "../icons";
 
 type Props = {
   videoIds: number[];
@@ -24,12 +23,16 @@ type Props = {
   bottomInset: number;
   onBack?: () => void;
   onNearEnd?: () => void;
+  /** 逐集模式：这一部剧的 id（网页版「看全集」） */
+  episodeOf?: number;
   /** 从观看记录续播：起始集数与秒数 */
   startEp?: number;
   startTime?: number;
 };
 
-export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime }: Props) {
+export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime, episodeOf }: Props) {
+  /** 逐集模式（网页版「看全集」）：整页只放 episodeOf 这一部剧，每一格是一集，上下滑切集 */
+  const epMode = episodeOf != null;
   const store = useStore();
   const { isLiked, isFav, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, muted, setMuted, volume, setVolume, toast, addHistory, user, setLoginOpen } = store;
   const isDesktop = !isMobile;
@@ -58,7 +61,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const [descOpen, setDescOpen] = useState(false);
   /* 续播：拿到时长后再 seek 一次（只对进入时那一条生效） */
   const resumeRef = useRef<{ key: string; t: number } | null>(
-    startTime && startTime > 1 ? { key: `${videoIds[startIndex]}:${startEp || 1}`, t: startTime } : null,
+    startTime && startTime > 1 ? { key: `${episodeOf ?? videoIds[startIndex]}:${startEp || 1}`, t: startTime } : null,
   );
   /* 观看进度：onTime 里节流写回 store，卸载时再兜一次 */
   const liveRef = useRef({ id: 0, ep: 1, dur: 0, t: 0 });
@@ -124,9 +127,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     mode: "idle" | "hold" | "scrub" | "pan"; base: number; width: number; playing: boolean;
   } | null>(null);
 
-  const curId = videoIds[index];
+  const curId = epMode ? episodeOf! : videoIds[index];
   const detail = details[curId];
-  const curEp = epMap[curId] || 1;
+  /* 逐集模式下每一格对应一集（按集号排序）；详情还没到时按「第 index+1 集」占位 */
+  const epList = useMemo(() => [...(detail?.episodes || [])].sort((a, b) => a.ep_num - b.ep_num), [detail]);
+  const curEp = epMode ? (epList[index]?.ep_num ?? index + 1) : (epMap[curId] || 1);
+  /* 详情未到时先按起始位置预留格子，否则滚动位置会被压回第 1 格、播错集 */
+  const slideCount = epMode ? Math.max(epList.length, startIndex + 1) : videoIds.length;
   const playKey = `${curId}:${curEp}`;
   const playUrl = playUrls[playKey] || "";
   useEffect(() => { videoRef.current?.trace("page.active", { active, view: mode, video_id: curId, episode: curEp }); }, [active, mode, curId, curEp]);
@@ -313,17 +320,17 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     const el = boxRef.current;
     if (!el) return;
     const h = el.clientHeight || 1;
-    const i = Math.max(0, Math.min(videoIds.length - 1, Math.round(el.scrollTop / h)));
+    const i = Math.max(0, Math.min(slideCount - 1, Math.round(el.scrollTop / h)));
     setIndex((prev) => (prev === i ? prev : i));
-    if (onNearEnd && i >= videoIds.length - 3) onNearEnd();
-  }, [videoIds.length, onNearEnd, fs]);
+    if (!epMode && onNearEnd && i >= videoIds.length - 3) onNearEnd();
+  }, [slideCount, epMode, videoIds.length, onNearEnd, fs]);
 
   const go = useCallback((delta: number) => {
     const el = boxRef.current;
     if (!el) return;
-    const next = Math.max(0, Math.min(videoIds.length - 1, index + delta));
+    const next = Math.max(0, Math.min(slideCount - 1, index + delta));
     el.scrollTo({ top: next * el.clientHeight, behavior: "smooth" });
-  }, [index, videoIds.length]);
+  }, [index, slideCount]);
 
   /* 初始定位 */
   useEffect(() => {
@@ -339,7 +346,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   /* 拉详情（当前 + 邻接预取） */
   useEffect(() => {
     let alive = true;
-    const need = [videoIds[index], videoIds[index + 1], videoIds[index - 1]].filter(Boolean);
+    const need = epMode ? [episodeOf!] : [videoIds[index], videoIds[index + 1], videoIds[index - 1]].filter(Boolean);
     need.forEach((id) => {
       if (details[id]) return;
       api.video(id).then((d) => { if (alive) setDetails((m) => ({ ...m, [id]: d })); }).catch(() => {});
@@ -359,6 +366,62 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kind, index, videoIds]);
+
+  /* 逐集模式：详情到达后，按集号对准进入时的那一集（集号不连续时 index 与集号对不上） */
+  const alignedRef = useRef(!epMode);
+  useEffect(() => {
+    if (alignedRef.current || !epList.length) return;
+    alignedRef.current = true;
+    const i = epList.findIndex((e) => e.ep_num === (startEp || 1));
+    if (i >= 0 && i !== index) {
+      setIndex(i);
+      const el = boxRef.current;
+      if (el) el.scrollTop = i * (el.clientHeight || 1);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [epList]);
+
+  /* 网页版：逐集模式下，当前集稳定播放 4 秒后，提前取下一集的播放地址，并让服务器预取开头几段 */
+  const prefetchedRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!import.meta.env.VITE_WEB || !epMode || !active || paused || waiting || err) return undefined;
+    const next = epList[index + 1];
+    if (!next) return undefined;
+    const key = `${curId}:${next.ep_num}`;
+    if (prefetchedRef.current.has(key)) return undefined;
+    const timer = window.setTimeout(async () => {
+      prefetchedRef.current.add(key);
+      try {
+        let url = playUrls[key];
+        if (!url) {
+          const info = await api.play(curId, next.ep_num);
+          url = info?.video_url || "";
+          if (url) setPlayUrls((m) => (m[key] ? m : { ...m, [key]: url }));
+        }
+        if (url) {
+          await fetch("/api/prefetch", {
+            method: "POST", credentials: "same-origin",
+            headers: { "Content-Type": "application/json" }, body: JSON.stringify({ u: url }),
+          });
+        }
+      } catch {
+        prefetchedRef.current.delete(key);
+      }
+    }, 4000);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [epMode, active, paused, waiting, err, index, epList, curId]);
+
+  /* 网页版一级滚动：「看全集」进入这部剧的逐集模式，从当前集、当前进度接着播 */
+  const showAllEps = !!import.meta.env.VITE_WEB && !epMode && kind === "video" && epList.length > 1;
+  const openAllEpisodes = () => {
+    if (!epList.length) return;
+    const i = Math.max(0, epList.findIndex((e) => e.ep_num === curEp));
+    store.push({
+      kind: "feed", videoIds: [curId], index: i, title: meta.title, source: "episodes",
+      episodeOf: curId, startEp: curEp, startTime: time > 3 ? time : undefined,
+    });
+  };
 
   /* 拉播放地址 */
   useEffect(() => {
@@ -678,7 +741,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     el.addEventListener("touchmove", fn, { passive: false });
     return () => el.removeEventListener("touchmove", fn);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDesktop, videoIds.length, fs]);
+  }, [isDesktop, slideCount, fs]);
 
   /* —— 进度条拖动（直接用当前触发元素的 BoundingRect，旋转舞台下按 Y 轴换算） —— */
   const barPctAt = (barEl: HTMLElement | null, clientX: number, clientY: number) => {
@@ -759,8 +822,15 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   };
 
   const pickEp = (ep: number) => {
-    setEpMap((m) => ({ ...m, [curId]: ep }));
     setPanel(null);
+    if (epMode) {
+      /* 逐集模式：选集 = 滑到那一格 */
+      const i = epList.findIndex((e) => e.ep_num === ep);
+      const el = boxRef.current;
+      if (i >= 0 && el) el.scrollTo({ top: i * el.clientHeight, behavior: Math.abs(i - index) > 3 ? "auto" : "smooth" });
+      return;
+    }
+    setEpMap((m) => ({ ...m, [curId]: ep }));
   };
 
   const likeCount = useMemo(() => {
@@ -768,7 +838,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     return base + (isLiked(curId) ? 1 : 0);
   }, [meta.like, curId, isLiked]);
 
-  if (!videoIds.length) {
+  if (!slideCount) {
     return <div className="absolute inset-0 bg-black flex items-center justify-center"><div className="w-9 h-9 spinner" /></div>;
   }
 
@@ -793,7 +863,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       <div ref={boxRef} onScroll={onScroll}
         className={`absolute inset-y-0 left-0 no-bar ${fs ? "overflow-hidden" : "overflow-y-scroll snap-y snap-mandatory overscroll-y-contain"}`}
         style={{ right: isDesktop && panel ? 372 : 0, transition: "right .3s cubic-bezier(.2,0,0,1)" }}>
-        {videoIds.map((vid, i) => {
+        {(epMode ? Array.from({ length: slideCount }, (_, i) => `ep-${i}`) : videoIds).map((vid, i) => {
           const isActive = i === index;
           return (
             <section
@@ -959,7 +1029,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                 </div>
               ) : (
                 <div className="absolute inset-0">
-                  <Img src={cards[vid]?.cover || posts[vid]?.cover || details[vid]?.cover || (isActive ? detail?.cover : "") || ""} eager={Math.abs(i - index) <= 1} />
+                  <Img src={(() => { const sid = epMode ? episodeOf! : (vid as number); return cards[sid]?.cover || posts[sid]?.cover || details[sid]?.cover || (isActive ? detail?.cover : "") || ""; })()} eager={Math.abs(i - index) <= 1} />
                   <div className="absolute inset-0" style={{ background: "rgba(0,0,0,.25)" }} />
                 </div>
               )}
@@ -1044,13 +1114,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                   <div className="desktop-context-header">
                     <button onClick={onBack} aria-label="返回"><IBack size={17} /></button>
                     <span>{title}</span>
-                    <small>{index + 1} / {videoIds.length}</small>
+                    <small>{index + 1} / {slideCount}</small>
                   </div>
                 ) : (
                   <div className="absolute inset-x-0 z-20 flex items-center gap-2 px-2.5" style={{ top: "calc(var(--sat, 0px) + 8px)", paddingRight: 148 }}>
                     <button onClick={onBack} aria-label="返回" className="hg-chip w-9 h-9 rounded-full flex items-center justify-center pressable elev-1"><IBack size={20} /></button>
                     <span className="text-[14.5px] font-semibold hg-ink hg-ov-shadow truncate">{title}</span>
-                    <span className="ml-auto px-2 py-0.5 rounded-full hg-chip text-[11px] font-semibold" style={{ color: "rgba(255,255,255,.9)" }}>{index + 1} / {videoIds.length}</span>
+                    <span className="ml-auto px-2 py-0.5 rounded-full hg-chip text-[11px] font-semibold" style={{ color: "rgba(255,255,255,.9)" }}>{index + 1} / {slideCount}</span>
                   </div>
                 )
               ) : null}
@@ -1086,10 +1156,10 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                   <button onClick={() => go(-1)} disabled={index === 0} aria-label="上一个" title="上一个 ↑">
                     <IChevronUp size={19} strokeWidth={1.8} />
                   </button>
-                  <button onClick={() => go(1)} disabled={index >= videoIds.length - 1} aria-label="下一个" title="下一个 ↓">
+                  <button onClick={() => go(1)} disabled={index >= slideCount - 1} aria-label="下一个" title="下一个 ↓">
                     <IChevronDown size={19} strokeWidth={1.8} />
                   </button>
-                  <small>{String(index + 1).padStart(2, "0")} / {String(videoIds.length).padStart(2, "0")}</small>
+                  <small>{String(index + 1).padStart(2, "0")} / {String(slideCount).padStart(2, "0")}</small>
                 </div>
 
                 {kind === "video" && (
@@ -1136,6 +1206,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       第 {curEp}/{episodes.length} 集
                     </span>
                   )}
+                  {showAllEps && isActive && (
+                    <button onClick={openAllEpisodes}
+                      className="shrink-0 flex items-center gap-1 px-2 py-px rounded-md text-[10.5px] font-bold text-white pressable"
+                      style={{ background: "rgba(255,255,255,.22)" }}>
+                      <ILayers size={11} /> 看全集
+                    </button>
+                  )}
                   {!!meta.score && (
                     <span className="shrink-0 text-[11px] font-bold hg-gold hg-ov-shadow">{meta.score.toFixed(1)} 分</span>
                   )}
@@ -1160,10 +1237,19 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     style={{ background: "linear-gradient(0deg, rgba(0,0,0,.82) 0%, rgba(0,0,0,.42) 45%, transparent 100%)" }} />
                   <p className="relative px-4 pb-2 text-[14px] font-semibold leading-snug hg-ink hg-ov-shadow clamp-2">{meta.title}</p>
                   <div className="relative pt-1.5 pb-2">
-                    <button onClick={() => setPanel("detail")}
-                      className="px-4 flex items-center gap-0.5 text-[10.5px] font-medium hg-ink hg-ov-shadow pressable">
-                      详情 · 第 {curEp} 集<IChevR size={11} />
-                    </button>
+                    <div className="px-4 flex items-center gap-2.5">
+                      <button onClick={() => setPanel("detail")}
+                        className="flex items-center gap-0.5 text-[10.5px] font-medium hg-ink hg-ov-shadow pressable">
+                        {epMode ? `第 ${epList[i]?.ep_num ?? i + 1} / ${epList.length || "…"} 集 · 上下滑切集` : `详情 · 第 ${curEp} 集`}<IChevR size={11} />
+                      </button>
+                      {showAllEps && isActive && (
+                        <button onClick={openAllEpisodes}
+                          className="flex items-center gap-1 px-2 py-[3px] rounded-full text-[10.5px] font-semibold text-white pressable"
+                          style={{ background: "rgba(255,255,255,.18)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.22)" }}>
+                          <ILayers size={11} /> 看全集 · {epList.length} 集
+                        </button>
+                      )}
+                    </div>
                     {isActive && (
                       <div className="mx-4 mt-1.5 relative" style={{ height: 22, touchAction: "none" }}
                         onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={onBarUp} onPointerCancel={onBarUp}>
@@ -1195,7 +1281,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
           visible={active && !idle}
           seekEnabled={active && !controlsLocked}
           seekKey={playKey}
-          nextDisabled={!episodes.some((e) => e.ep_num === curEp + 1) && index >= videoIds.length - 1}
+          nextDisabled={!episodes.some((e) => e.ep_num === curEp + 1) && index >= slideCount - 1}
           nextTitle={episodes.some((e) => e.ep_num === curEp + 1) ? "下一集 E" : "下一部 ↓"}
           onToggle={() => videoRef.current?.toggle()}
           onSeek={(t, source) => { videoRef.current?.seek(t, source); setTime(t); }}

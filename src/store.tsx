@@ -6,7 +6,10 @@ import type { User } from "./types";
 
 export type Platform = "android" | "ios" | "windows" | "macos" | "linux";
 export type Theme = "dark" | "light";
-export type Tab = "home" | "search" | "category" | "profile";
+export type Tab = "home" | "search" | "category" | "profile" | "library";
+
+/** 网页版打开先进「剧库」封面墙；原生 App 保持首页 */
+export const DEFAULT_TAB: Tab = import.meta.env.VITE_WEB ? "library" : "home";
 
 /** 播放页上下文：ids 是来源列表，index 是当前条目。 */
 export type FeedContext = {
@@ -20,6 +23,8 @@ export type FeedContext = {
   /** 从观看记录续播：起始集数与秒数 */
   startEp?: number;
   startTime?: number;
+  /** 逐集模式（网页版「看全集」）：整页只放这一部剧，上下滑切换集数 */
+  episodeOf?: number;
 };
 
 export type Page =
@@ -31,7 +36,7 @@ export type Page =
   | { kind: "post"; key: string; id: number };
 
 export type PageInput =
-  | { kind: "feed"; videoIds: number[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number }
+  | { kind: "feed"; videoIds: number[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number; episodeOf?: number }
   | { kind: "channel"; cate: string; name: string }
   | { kind: "ranks" }
   | { kind: "settings" }
@@ -139,7 +144,7 @@ let seq = 0;
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [p, setP] = useState<Persist>(loadPersist);
   const [theme, setThemeState] = useState<Theme>(readTheme);
-  const [tab, setTabRaw] = useState<Tab>("home");
+  const [tab, setTabRaw] = useState<Tab>(DEFAULT_TAB);
   const [stack, setStack] = useState<Page[]>([]);
   const [user, setUser] = useState<User | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);

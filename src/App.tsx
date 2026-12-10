@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useStore, type Page, type Tab } from "./store";
+import { useStore, DEFAULT_TAB, type Page, type Tab } from "./store";
 import { isMobile, selfTest } from "./api";
 import { addPluginListener, invoke } from "@tauri-apps/api/core";
 import { runBack } from "./back";
 import Home from "./pages/Home";
+import Library from "./pages/Library";
 import Search, { RankPage } from "./pages/Search";
 import Category, { ChannelPage } from "./pages/Category";
 import Profile from "./pages/Profile";
@@ -21,6 +22,7 @@ import { IGrid, IGridF, IHome, IHomeF, ISearch, IUser, IUserF, Logo } from "./ic
 function TabBar() {
   const { tab, setTab, theme } = useStore();
   const items: { k: Tab; label: string }[] = [
+    ...(import.meta.env.VITE_WEB ? [{ k: "library" as Tab, label: "剧库" }] : []),
     { k: "home", label: "首页" },
     { k: "search", label: "搜索" },
     { k: "category", label: "分类" },
@@ -68,7 +70,7 @@ function StackPage({ page, onBack, wide, top, bottomInset }: {
   if (page.kind === "feed") {
     return (
       <Feed videoIds={page.videoIds} startIndex={page.index} title={page.title} kind={page.feedKind || "video"}
-        startEp={page.startEp} startTime={page.startTime}
+        startEp={page.startEp} startTime={page.startTime} episodeOf={page.episodeOf}
         mode="context" active={top} bottomInset={bottomInset} onBack={onBack} />
     );
   }
@@ -128,6 +130,7 @@ function AppBody() {
     <div className={`absolute inset-0 flex bg-canvas plat-${platform}`}>
       {!isMobile && <DesktopRail collapsed={collapsed} />}
       <div ref={mainRef} className="relative flex-1 min-w-0 overflow-hidden win-main">
+        {import.meta.env.VITE_WEB && <div className={vis("library")}><Library active={pageActive && tab === "library"} /></div>}
         <div className={vis("home")}><Home active={pageActive && tab === "home"} bottomInset={bottomInset} /></div>
         <div className={vis("search")}><Search active={pageActive && tab === "search"} wide={wide} /></div>
         <div className={vis("category")}><Category wide={wide} active={pageActive && tab === "category"} /></div>
@@ -200,6 +203,7 @@ function ShellInner({ collapsed, theater }: { collapsed: boolean; theater: boole
     <div className={`absolute inset-0 flex bg-canvas plat-${platform}`}>
       {!theater && <DesktopRail collapsed={collapsed} />}
       <div ref={mainRef} className={`relative flex-1 min-w-0 overflow-hidden win-main ${theater ? "is-theater-main" : ""}`}>
+        {import.meta.env.VITE_WEB && <div className={vis("library")}><Library active={pageActive && tab === "library"} /></div>}
         <div className={vis("home")}><Home active={pageActive && tab === "home"} bottomInset={14} /></div>
         <div className={vis("search")}><Search active={pageActive && tab === "search"} wide={wide} /></div>
         <div className={vis("category")}><Category wide={wide} active={pageActive && tab === "category"} /></div>
@@ -244,7 +248,7 @@ export default function App() {
     if (runBack()) return;                                  // 播放器的选集/评论/图文面板
     if (loginOpen) { setLoginOpen(false); return; }
     if (stack.length) { pop(); return; }
-    if (tab !== "home") { setTab("home"); return; }
+    if (tab !== DEFAULT_TAB) { setTab(DEFAULT_TAB); return; }
     invoke("plugin:app|exit", { code: 0 }).catch(() => {});
   };
 

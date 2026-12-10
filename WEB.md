@@ -31,3 +31,10 @@ python3 hghub-web/verify.py --merge                           # 另外验多集�
 改密码：`sudo -u hghub HGHUB_DATA=/var/lib/hghub-web hghub-web set-password && sudo systemctl restart hghub-web`
 
 注意：当前为明文 HTTP，登录密码不加密传输；需要时请自行配域名与 HTTPS 反向代理。
+
+## 网页版专属体验
+
+- **剧库**（默认首页）：全部剧的封面墙，拉全量剧目后随机排列，「换一批」重新洗牌；列表在浏览器缓存 6 小时。点封面从这部剧开始进入刷剧流。
+- **看全集**：刷剧时点标题下方「看全集」进入逐集模式（`episodeOf`），上下滑切换这部剧的上下集，从当前集、当前进度接着播；选集面板在此模式下直接滑到对应集。
+- **预加载下一集**：逐集模式下当前集稳定播放 4 秒后，浏览器先取下一集播放地址，再 `POST /api/prefetch {u}` 让服务器后台取回清单 + Key + 开头约 20 秒分片，存入磁盘缓存（上限 300MB、30 分钟过期）；`/media` 无 Range 的请求优先命中缓存（响应头 `x-hg-prefetch: hit`）。
+- 以上只在网页版构建（`VITE_WEB`）中启用，原生 App 不变。

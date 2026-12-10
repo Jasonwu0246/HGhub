@@ -48,7 +48,14 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
     }
   }, [toast]);
 
-  useEffect(() => { if (!items.length) load(1); /* eslint-disable-next-line */ }, []);
+  /* 首次切到首页才拉数据：网页版默认先进剧库，避免后台首页抢网络、偷偷起播 */
+  const startedRef = useRef(false);
+  useEffect(() => {
+    if (!active || startedRef.current) return;
+    startedRef.current = true;
+    if (!items.length) load(1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
   useEffect(() => {
     if (lineVersion === 0) return;
     loadingRef.current = false;

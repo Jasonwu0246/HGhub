@@ -5,8 +5,7 @@ import { APP_VERSION } from "../api";
 import { Avatar } from "./ui";
 import {
   IClose, IGrid, IGridF, IHome, IHomeF, IMinus, IMoon, IRestore, ISearch, ISettings, ISidebar,
-  ISquare, ISun, ITrophy, IUser, IUserF, Logo,
-} from "../icons";
+  ISquare, ISun, ITrophy, IUser, IUserF, Logo, IFilm, IFilmF } from "../icons";
 
 const appWindow = () => getCurrentWindow();
 
@@ -67,6 +66,7 @@ export function DesktopRail({ collapsed }: { collapsed: boolean }) {
     top?.kind === "settings" ? "settings" : top?.kind === "ranks" ? "ranks" : null;
   const onTab = (key: Tab | "search") => !railPage && tab === key;
   const items: { key: Tab; label: string; Icon: typeof IHome; Filled: typeof IHomeF }[] = [
+    ...(import.meta.env.VITE_WEB ? [{ key: "library" as Tab, label: "剧库", Icon: IFilm, Filled: IFilmF }] : []),
     { key: "home", label: "首页", Icon: IHome, Filled: IHomeF },
     { key: "category", label: "分类", Icon: IGrid, Filled: IGridF },
     { key: "profile", label: "我的", Icon: IUser, Filled: IUserF },

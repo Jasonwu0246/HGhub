@@ -110,3 +110,8 @@ export const IFileText = S(<><path d="M6.5 3.5h7.2l3.8 3.8v13.2H6.5z" /><path d=
 export const IInfo = S(<><circle cx="12" cy="12" r="8.5" /><path d="M12 11v5.2" /><circle cx="12" cy="8.1" r="0.9" fill="currentColor" stroke="none" /></>);
 
 export const IBroom = S(<><path d="M14.5 4.5 9 10" /><path d="m9.6 8.6 5.8 5.8" /><path d="M8.4 13.6c-2 1.1-3.2 2.9-3.6 5.4 2.5-.4 4.3-1.6 5.4-3.6" /><path d="m11.6 11.4-1.2 1.2" /></>);
+/* 网页版：剧库（封面墙）/ 换一批 / 看全集 */
+export const IFilm = S(<><rect x="3.5" y="4" width="17" height="16" rx="2.6" /><path d="M8 4v16M16 4v16M3.5 9h4.5M3.5 15h4.5M16 9h4.5M16 15h4.5" /></>);
+export const IFilmF = S(<path d="M6.1 3.2h11.8a3.4 3.4 0 0 1 3.4 3.4v10.8a3.4 3.4 0 0 1-3.4 3.4H6.1a3.4 3.4 0 0 1-3.4-3.4V6.6a3.4 3.4 0 0 1 3.4-3.4ZM4.6 8.2v1.6h2.6V8.2Zm0 6v1.6h2.6v-1.6Zm12.2-6v1.6h2.6V8.2Zm0 6v1.6h2.6v-1.6ZM9 4.8v14.4h6V4.8Z" />, true);
+export const IShuffle = S(<><path d="M16 3.5h4.5V8" /><path d="M3.5 18.5 20.5 3.5" /><path d="M20.5 16v4.5H16" /><path d="m14.6 14.6 5.9 5.9" /><path d="M3.5 5.5l5.2 5.2" /></>);
+export const ILayers = S(<><path d="m12 3.5 8.5 4.6-8.5 4.6-8.5-4.6Z" /><path d="m3.5 12.4 8.5 4.6 8.5-4.6" /><path d="m3.5 16.4 8.5 4.6 8.5-4.6" /></>);
