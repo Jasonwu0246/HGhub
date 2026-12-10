@@ -381,20 +381,26 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [epList]);
 
-  /* 网页版：逐集模式下，当前集稳定播放 4 秒后，提前取下一集的播放地址，并让服务器预取开头几段 */
+  /* 网页版：当前视频稳定播放 4 秒后，提前取「下一格」的播放地址，并让服务器预取它开头约 20 秒。
+     逐集模式 → 这部剧的下一集；刷剧模式 → 下一部剧将要播的那一集（默认第 1 集）。
+     快速划过（不满 4 秒）的不会触发，避免白白耗流量。 */
   const prefetchedRef = useRef<Set<string>>(new Set());
+  const nextTarget: { id: number; ep: number } | null = epMode
+    ? (epList[index + 1] ? { id: curId, ep: epList[index + 1].ep_num } : null)
+    : (kind === "video" && videoIds[index + 1] ? { id: videoIds[index + 1], ep: epMap[videoIds[index + 1]] || 1 } : null);
+  const nextKey = nextTarget ? `${nextTarget.id}:${nextTarget.ep}` : "";
   useEffect(() => {
-    if (!import.meta.env.VITE_WEB || !epMode || !active || paused || waiting || err) return undefined;
-    const next = epList[index + 1];
-    if (!next) return undefined;
-    const key = `${curId}:${next.ep_num}`;
+    if (!import.meta.env.VITE_WEB || !active || paused || waiting || err || !nextTarget) return undefined;
+    const next = { ep_num: nextTarget.ep };
+    const nextId = nextTarget.id;
+    const key = nextKey;
     if (prefetchedRef.current.has(key)) return undefined;
     const timer = window.setTimeout(async () => {
       prefetchedRef.current.add(key);
       try {
         let url = playUrls[key];
         if (!url) {
-          const info = await api.play(curId, next.ep_num);
+          const info = await api.play(nextId, next.ep_num);
           url = info?.video_url || "";
           if (url) setPlayUrls((m) => (m[key] ? m : { ...m, [key]: url }));
         }
@@ -410,7 +416,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     }, 4000);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [epMode, active, paused, waiting, err, index, epList, curId]);
+  }, [active, paused, waiting, err, nextKey]);
 
   /* 网页版一级滚动：「看全集」进入这部剧的逐集模式，从当前集、当前进度接着播 */
   const showAllEps = !!import.meta.env.VITE_WEB && !epMode && kind === "video" && epList.length > 1;
