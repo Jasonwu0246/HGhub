@@ -6,6 +6,7 @@ import getpass, http.cookiejar, json, re, sys, urllib.error, urllib.parse, urlli
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 WANT_DL = "--download" in sys.argv
 WANT_MERGE = "--merge" in sys.argv
+WANT_ZIP = "--zip" in sys.argv
 BASE = (ARGS[0] if ARGS else "http://127.0.0.1:8900").rstrip("/")
 results = []
 def mark(name, ok, info=""):
@@ -161,6 +162,37 @@ if WANT_MERGE:
                 mark("合并成片完整解码无错误", dec.returncode == 0 and not dec.stderr.strip(), dec.stderr.strip()[:160])
                 mark("合并时长 = 各集清单之和", abs(dur - st["expected"]) <= st["expected"] * 0.03 + 2, f"{dur:.1f}s vs {st['expected']:.1f}s")
                 mark("每集一个章节", len(chs) == len(eps2), f"{len(chs)} 个")
+            shutil.rmtree(tmp, ignore_errors=True)
+
+if WANT_ZIP:
+    import io, os, shutil, subprocess, tempfile, time, zipfile
+    eps3 = [e.get("ep_num") for e in eps[:3] if e.get("ep_num")]
+    print(f"== 分集打包：id={vid} 第{eps3}集")
+    s, _, b = req("/api/download/start", json.dumps({"id": vid, "eps": eps3, "pack": True}).encode(), "application/json", 60)
+    job = (json.loads(b or b"{}") or {}).get("job") if s == 200 else None
+    mark("打包任务已创建", bool(job), job or f"{s} {b[:120]!r}")
+    st, t0 = {}, time.time()
+    while job and time.time() - t0 < 1800:
+        s, _, b = req(f"/api/download/status/{job}")
+        st = json.loads(b or b"{}")
+        if st.get("state") in ("done", "error"): break
+        print(f"   {st.get('state')} 第{st.get('ep_index')}/{st.get('ep_count')}集 {st.get('done')}/{st.get('total')}   ", end="\r", flush=True)
+        time.sleep(2)
+    print()
+    ok = st.get("state") == "done"
+    mark("服务器完成打包", ok, f"{st.get('filename')} {st.get('bytes', 0)/1048576:.1f}MB" if ok else str(st.get("error")))
+    if ok:
+        s, h, b = req(f"/download/{job}", timeout=1800)
+        mark("zip 下载且大小与声明一致", s == 200 and len(b) == st["bytes"], f"{s} {len(b)}B")
+        z = zipfile.ZipFile(io.BytesIO(b))
+        bad = z.testzip()
+        mark("zip 内每个文件 CRC 校验", bad is None and len(z.infolist()) == len(eps3), f"{len(z.infolist())} 个文件" + (f"，坏：{bad}" if bad else ""))
+        if shutil.which("ffmpeg"):
+            tmp = tempfile.mkdtemp(); z.extractall(tmp); errs = 0
+            for info in z.infolist():
+                dec = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", os.path.join(tmp, info.filename), "-f", "null", "-"], capture_output=True, text=True)
+                errs += 1 if (dec.returncode or dec.stderr.strip()) else 0
+            mark("每集都能完整解码", errs == 0, f"{len(z.infolist()) - errs}/{len(z.infolist())}")
             shutil.rmtree(tmp, ignore_errors=True)
 
 s, _, b = req("/api/media-stats")

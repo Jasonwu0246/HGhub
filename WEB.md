@@ -40,4 +40,5 @@ python3 hghub-web/verify.py --merge                           # 另外验多集�
 - **边播边预读**：服务器发出媒体清单时记下分片顺序；浏览器每要第 N 段，后台把 N+1..N+4 段先取进同一缓存（同时最多 4 个）；同一分片正在取时浏览器请求等它完成，不重复取上游。
 - **更大缓冲**：网页版 hls.js `maxBufferLength` 60 秒、`maxMaxBufferLength` 120 秒（原生仍为 30/60）。
 - **测速**：`/media` 响应带 `Server-Timing`（`upstream;dur=` 或 `cache;desc="hit"`）；`GET /api/media-stats` 汇总最近 500 次媒体请求（命中率、上游耗时与速度）；`verify.py` 末尾会打印。
+- **下载整部（分集打包 zip）**：选集面板顶部「下载整部」一键把全部集数逐集取回、各自无损封装为 MP4（不检查规格、不转码，格式不一致也不影响），算好每个文件大小与 CRC32；下载时 `/download/<job>` 边读边发一个仅存储不压缩的 zip（准确 Content-Length，不在服务器生成整个 zip 文件，单包上限 4GB）。iPhone「文件」里点 zip 即解压为「剧名/剧名 第01集.mp4…」。「选几集下载」里也可选「分集打包 zip」或「合并成一个视频」。`verify.py --zip` 用真实剧集验证前三集打包。
 - 以上只在网页版构建（`VITE_WEB`）中启用，原生 App 不变。

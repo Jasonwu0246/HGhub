@@ -43,6 +43,8 @@ rand = "0.8"
 rpassword = "7"
 sha2 = "0.10"
 tokio-util = { version = "0.7", features = ["io"] }
+tokio-stream = "0.1"
+crc32fast = "1"
 
 [profile.release]
 panic = "abort"

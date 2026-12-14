@@ -50,12 +50,14 @@ pub struct Status {
     pub error: Option<String>,
     /// 多集时检查规格的结论（哪几集要转码）
     pub note: Option<String>,
+    /// 分集打包（zip）：每集单独一个 MP4，不合并、不转码
+    pub pack: bool,
     #[serde(skip)]
     pub created: u64,
 }
 
 fn busy(state: &str) -> bool {
-    matches!(state, "checking" | "running" | "muxing" | "transcoding" | "merging")
+    matches!(state, "checking" | "running" | "muxing" | "transcoding" | "merging" | "packing")
 }
 
 pub struct Downloads {
@@ -95,10 +97,20 @@ impl Downloads {
     /// 成片路径与文件名（仅 done 状态）
     pub fn file(&self, job: &str) -> Option<(PathBuf, String)> {
         let s = self.status(job)?;
-        (s.state == "done").then(|| (self.dir.join(job).join("out.mp4"), s.filename))
+        (s.state == "done" && !s.pack).then(|| (self.dir.join(job).join("out.mp4"), s.filename))
     }
 
-    pub fn start(self: &Arc<Self>, app: Arc<crate::App>, id: i64, eps: Vec<u32>) -> Result<String, String> {
+    /// 分集打包任务：zip 里的各项与 zip 文件名（仅 done 状态）
+    pub fn zip(&self, job: &str) -> Option<(Vec<crate::zipstream::Entry>, String)> {
+        let s = self.status(job)?;
+        if s.state != "done" || !s.pack {
+            return None;
+        }
+        let text = std::fs::read_to_string(self.dir.join(job).join("zip.json")).ok()?;
+        Some((serde_json::from_str(&text).ok()?, s.filename))
+    }
+
+    pub fn start(self: &Arc<Self>, app: Arc<crate::App>, id: i64, eps: Vec<u32>, pack: bool) -> Result<String, String> {
         self.cleanup();
         let mut eps = eps;
         eps.sort_unstable();
@@ -110,13 +122,13 @@ impl Downloads {
         if eps.len() > MAX_EPISODES {
             return Err(format!("一次最多 {MAX_EPISODES} 集"));
         }
-        let key = if eps.len() == 1 {
+        let key = if eps.len() == 1 && !pack {
             format!("{id}-{}", eps[0])
         } else {
             use sha2::{Digest, Sha256};
             let list = eps.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
             let h: String = Sha256::digest(list.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect();
-            format!("{id}-m{}-{}-{h}", eps[0], eps[eps.len() - 1])
+            format!("{id}-{}{}-{}-{h}", if pack { "z" } else { "m" }, eps[0], eps[eps.len() - 1])
         };
         {
             let jobs = self.jobs.lock().unwrap();
@@ -131,7 +143,7 @@ impl Downloads {
             }
         }
         let status = Arc::new(Mutex::new(Status {
-            state: if eps.len() > 1 { "checking" } else { "running" },
+            state: if eps.len() > 1 && !pack { "checking" } else { "running" },
             done: 0,
             total: 0,
             ep_index: 0,
@@ -143,13 +155,14 @@ impl Downloads {
             expected: 0.0,
             error: None,
             note: None,
+            pack,
             created: now(),
         }));
         self.jobs.lock().unwrap().insert(key.clone(), status.clone());
         let work = self.dir.join(&key);
         tokio::spawn(async move {
             let _ = std::fs::remove_dir_all(&work);
-            let r = run(app, id, eps, &work, status.clone()).await;
+            let r = run(app, id, eps, pack, &work, status.clone()).await;
             let mut s = status.lock().unwrap();
             s.created = now();
             match r {
@@ -237,15 +250,16 @@ fn ep_label(eps: &[u32]) -> String {
     }
 }
 
-async fn run(app: Arc<crate::App>, id: i64, eps: Vec<u32>, work: &Path, status: Arc<Mutex<Status>>) -> Result<(), String> {
+async fn run(app: Arc<crate::App>, id: i64, eps: Vec<u32>, pack: bool, work: &Path, status: Arc<Mutex<Status>>) -> Result<(), String> {
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
     let title = api::api_video(tauri::State(&app.api), id)
         .await
         .ok()
         .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(str::to_string))
         .unwrap_or_else(|| format!("剧集{id}"));
-    status.lock().unwrap().filename = format!("{} {}.mp4", sanitize(&title), ep_label(&eps));
-    let multi = eps.len() > 1;
+    status.lock().unwrap().filename = format!("{} {}.{}", sanitize(&title), ep_label(&eps), if pack { "zip" } else { "mp4" });
+    // 只有「合并成一个视频」才需要先检查规格；分集打包每集原样保存
+    let multi = eps.len() > 1 && !pack;
 
     // ① 规划每一集；多集时先只取「清单 + 第一小段」检查规格，再决定怎么合并
     let mut plans: Vec<(u32, Plan)> = Vec::new();
@@ -321,6 +335,32 @@ async fn run(app: Arc<crate::App>, id: i64, eps: Vec<u32>, work: &Path, status: 
         expected_total += plan.expected;
         parts.push((*ep, plan.dir.join("out.mp4"), dur));
         status.lock().unwrap().expected = expected_total;
+    }
+
+    // ④' 分集打包：算好每集的大小与 CRC，写 zip 清单；下载时边读边发，不在磁盘上生成 zip
+    if pack {
+        status.lock().unwrap().state = "packing";
+        let width = eps.iter().max().map(|m| m.to_string().len()).unwrap_or(1).max(2);
+        let folder = sanitize(&title);
+        let mut entries = Vec::new();
+        for (ep, p, _) in &parts {
+            let (size, crc) = crate::zipstream::crc32_of(p.clone()).await?;
+            entries.push(crate::zipstream::Entry {
+                name: format!("{folder}/{folder} 第{ep:0width$}集.mp4"),
+                path: p.clone(),
+                size,
+                crc,
+            });
+        }
+        let total = crate::zipstream::total_size(&entries);
+        if total > crate::zipstream::LIMIT {
+            return Err(format!("整包约 {} MB，超过 4GB，请分批下载", total / 1024 / 1024));
+        }
+        std::fs::write(work.join("zip.json"), serde_json::to_string(&entries).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let mut s = status.lock().unwrap();
+        s.duration = parts.iter().map(|(_, _, d)| d).sum();
+        s.bytes = total;
+        return Ok(());
     }
 
     // ④ 合并

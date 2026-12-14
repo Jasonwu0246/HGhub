@@ -37,6 +37,7 @@ mod auth;
 mod download;
 mod prefetch;
 mod stats;
+mod zipstream;
 
 use axum::{
     body::{Body, Bytes},
@@ -305,11 +306,13 @@ struct DownloadReq {
     ep: Option<u32>,
     /// 多集合并为一个视频
     eps: Option<Vec<u32>>,
+    /// 分集打包成 zip（每集一个 MP4，不合并、不转码）
+    pack: Option<bool>,
 }
 
 async fn download_start(State(app): State<Arc<App>>, Json(r): Json<DownloadReq>) -> Response {
     let eps = r.eps.unwrap_or_default().into_iter().chain(r.ep).collect();
-    match app.downloads.start(app.clone(), r.id, eps) {
+    match app.downloads.start(app.clone(), r.id, eps, r.pack.unwrap_or(false)) {
         Ok(job) => Json(json!({ "job": job })).into_response(),
         Err(e) => err_response(e),
     }
@@ -323,6 +326,20 @@ async fn download_status(State(app): State<Arc<App>>, Path(job): Path<String>) -
 }
 
 async fn download_file(State(app): State<Arc<App>>, Path(job): Path<String>) -> Response {
+    if let Some((entries, name)) = app.downloads.zip(&job) {
+        let len = zipstream::total_size(&entries);
+        let encoded = percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC).to_string();
+        return (
+            [
+                (header::CONTENT_TYPE, "application/zip".to_string()),
+                (header::CONTENT_LENGTH, len.to_string()),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"episodes.zip\"; filename*=UTF-8''{encoded}")),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+            zipstream::stream(entries),
+        )
+            .into_response();
+    }
     let Some((path, name)) = app.downloads.file(&job) else {
         return (StatusCode::NOT_FOUND, "下载任务不存在、未完成或已过期").into_response();
     };
