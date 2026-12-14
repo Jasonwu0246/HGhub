@@ -7,7 +7,7 @@ import { IDownload } from "../icons";
 type Status = {
   state: "checking" | "running" | "muxing" | "transcoding" | "merging" | "packing" | "done" | "error";
   done: number; total: number; ep_index: number; ep_count: number; cur_ep: number;
-  filename: string; bytes: number; duration: number; expected: number; error?: string | null; note?: string | null; pack?: boolean;
+  filename: string; bytes: number; duration: number; expected: number; error?: string | null; note?: string | null; pack?: boolean; eps?: number[]; suggest_pack?: boolean;
 };
 
 async function call<T>(url: string, init?: RequestInit): Promise<T> {
@@ -67,11 +67,11 @@ export default function DownloadBar({ videoId, ep, epNums, selecting, selected, 
   }, [job, lsKey]);
 
   /** pack=true：分集打包成 zip（每集原样一个 MP4，不合并、不转码）；false：合并成一个视频 */
-  const start = async (eps: number[], pack = false) => {
+  const start = async (eps: number[], pack = false, force = false) => {
     setErr(null); setSt(null);
     try {
       const r = await call<{ job: string }>("/api/download/start", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: videoId, eps, pack }),
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: videoId, eps, pack, force }),
       });
       store.set(lsKey, r.job);
       setJob(r.job);
@@ -82,6 +82,13 @@ export default function DownloadBar({ videoId, ep, epNums, selecting, selected, 
   };
 
   const reset = () => { store.del(lsKey); setJob(null); setSt(null); setErr(null); };
+  /** 取消进行中的任务：服务器中止任务并停掉转码，界面回到初始状态 */
+  const cancel = async () => {
+    if (job) {
+      try { await call(`/api/download/cancel/${encodeURIComponent(job)}`, { method: "POST" }); } catch { /* 任务可能已结束 */ }
+    }
+    reset();
+  };
   const failed = err || st?.state === "error";
 
   // 进度：整体 =（已完成集数 + 当前集分片比例）/ 总集数
@@ -147,8 +154,9 @@ export default function DownloadBar({ videoId, ep, epNums, selecting, selected, 
     body = (
       <div>
         <div className="flex items-center text-[11.5px] text-on/90">
-          <span>{label}</span>
-          <span className="ml-auto text-mut">{overall}%</span>
+          <span className="min-w-0 truncate">{label}</span>
+          <span className="ml-auto pl-2 text-mut">{overall}%</span>
+          <button onClick={cancel} className="ml-3 shrink-0 text-[11px] font-semibold text-primary pressable">取消</button>
         </div>
         <div className="mt-2 h-1.5 rounded-full bg-s2 overflow-hidden">
           <div className="h-full bg-primary transition-all" style={{ width: `${overall}%` }} />
@@ -157,6 +165,8 @@ export default function DownloadBar({ videoId, ep, epNums, selecting, selected, 
         {s.ep_count > 1 && <div className="mt-1 text-[10.5px] text-dim">可以先去看别的，回到这部剧的选集还能看到进度。{s.state === "transcoding" ? "转码比较慢，请耐心等。" : ""}</div>}
       </div>
     );
+  } else if (st?.state === "error" && st.suggest_pack && st.eps?.length) {
+    body = null; // 只显示下方「改用分集打包 / 仍然合并」，避免两排按钮混在一起
   } else {
     body = (
       <div>
@@ -183,7 +193,22 @@ export default function DownloadBar({ videoId, ep, epNums, selecting, selected, 
   return (
     <div className="mb-3 rounded-(--r-sm) bg-s3 px-3 py-2.5">
       {body}
-      {failed && !selecting && (
+      {failed && !selecting && st?.suggest_pack && st.eps?.length ? (
+        <div>
+          <div className="text-[10.5px] text-on/80 leading-relaxed">{st.error}</div>
+          <div className="mt-2 flex gap-2">
+            <button onClick={() => start(st.eps!, true)}
+              className="flex-1 h-9 rounded-(--r-ctl) bg-primary text-on-primary text-[12px] font-semibold pressable">
+              改用分集打包（{st.eps.length} 集）
+            </button>
+            <button onClick={() => start(st.eps!, false, true)}
+              className="shrink-0 h-9 px-3 rounded-(--r-ctl) bg-s2 text-mut text-[11.5px] font-semibold pressable">
+              仍然合并（很慢）
+            </button>
+          </div>
+          <button onClick={reset} className="mt-1.5 text-[10.5px] text-primary pressable">算了</button>
+        </div>
+      ) : failed && !selecting && (
         <div className="mt-1.5 flex items-center text-[10.5px] text-mut">
           <span className="min-w-0 flex-1">失败：{err || st?.error}</span>
           <button onClick={reset} className="ml-2 text-primary pressable">知道了</button>

@@ -52,6 +52,10 @@ pub struct Status {
     pub note: Option<String>,
     /// 分集打包（zip）：每集单独一个 MP4，不合并、不转码
     pub pack: bool,
+    /// 本任务的集号（失败后「改用分集打包」用）
+    pub eps: Vec<u32>,
+    /// 合并前发现要重新编码画面：建议改用分集打包（不硬转，避免在弱 CPU 上耗很久）
+    pub suggest_pack: bool,
     #[serde(skip)]
     pub created: u64,
 }
@@ -63,6 +67,8 @@ fn busy(state: &str) -> bool {
 pub struct Downloads {
     dir: PathBuf,
     jobs: Mutex<HashMap<String, Arc<Mutex<Status>>>>,
+    /// 进行中任务的句柄：取消时中止（其 ffmpeg 子进程随之结束）
+    handles: Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
 
 impl Downloads {
@@ -70,7 +76,7 @@ impl Downloads {
         let dir = data_dir.join("downloads");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
-        Self { dir, jobs: Mutex::new(HashMap::new()) }
+        Self { dir, jobs: Mutex::new(HashMap::new()), handles: Mutex::new(HashMap::new()) }
     }
 
     fn cleanup(&self) {
@@ -110,7 +116,25 @@ impl Downloads {
         Some((serde_json::from_str(&text).ok()?, s.filename))
     }
 
-    pub fn start(self: &Arc<Self>, app: Arc<crate::App>, id: i64, eps: Vec<u32>, pack: bool) -> Result<String, String> {
+    /// 取消进行中的任务：中止任务（连带结束 ffmpeg），清掉临时文件
+    pub fn cancel(&self, job: &str) -> bool {
+        let Some(h) = self.handles.lock().unwrap().remove(job) else { return false };
+        h.abort();
+        if let Some(s) = self.jobs.lock().unwrap().get(job) {
+            let mut s = s.lock().unwrap();
+            s.state = "error";
+            s.error = Some("已取消".into());
+            s.created = now();
+        }
+        let work = self.dir.join(job);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let _ = tokio::fs::remove_dir_all(&work).await;
+        });
+        true
+    }
+
+    pub fn start(self: &Arc<Self>, app: Arc<crate::App>, id: i64, eps: Vec<u32>, pack: bool, force: bool) -> Result<String, String> {
         self.cleanup();
         let mut eps = eps;
         eps.sort_unstable();
@@ -156,13 +180,18 @@ impl Downloads {
             error: None,
             note: None,
             pack,
+            eps: eps.clone(),
+            suggest_pack: false,
             created: now(),
         }));
         self.jobs.lock().unwrap().insert(key.clone(), status.clone());
         let work = self.dir.join(&key);
-        tokio::spawn(async move {
+        let me = self.clone();
+        let job = key.clone();
+        let h = tokio::spawn(async move {
             let _ = std::fs::remove_dir_all(&work);
-            let r = run(app, id, eps, pack, &work, status.clone()).await;
+            let r = run(app, id, eps, pack, force, &work, status.clone()).await;
+            me.handles.lock().unwrap().remove(&job);
             let mut s = status.lock().unwrap();
             s.created = now();
             match r {
@@ -174,6 +203,7 @@ impl Downloads {
                 }
             }
         });
+        self.handles.lock().unwrap().insert(key.clone(), h.abort_handle());
         Ok(key)
     }
 }
@@ -215,12 +245,12 @@ fn enc(s: &str) -> String {
 
 /// 某目录所在分区的可用字节数（读不到时返回 None，不阻断）
 async fn free_bytes(dir: &Path) -> Option<u64> {
-    let out = tokio::process::Command::new("df").args(["--output=avail", "-B1"]).arg(dir).output().await.ok()?;
+    let out = tokio::process::Command::new("df").kill_on_drop(true).args(["--output=avail", "-B1"]).arg(dir).output().await.ok()?;
     String::from_utf8_lossy(&out.stdout).lines().nth(1)?.trim().parse().ok()
 }
 
 async fn probe(args: &[&str], file: &Path) -> Result<String, String> {
-    let out = tokio::process::Command::new("ffprobe")
+    let out = tokio::process::Command::new("ffprobe").kill_on_drop(true)
         .args(["-v", "error"])
         .args(args)
         .arg(file)
@@ -250,7 +280,7 @@ fn ep_label(eps: &[u32]) -> String {
     }
 }
 
-async fn run(app: Arc<crate::App>, id: i64, eps: Vec<u32>, pack: bool, work: &Path, status: Arc<Mutex<Status>>) -> Result<(), String> {
+async fn run(app: Arc<crate::App>, id: i64, eps: Vec<u32>, pack: bool, force: bool, work: &Path, status: Arc<Mutex<Status>>) -> Result<(), String> {
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
     let title = api::api_video(tauri::State(&app.api), id)
         .await
@@ -300,6 +330,13 @@ async fn run(app: Arc<crate::App>, id: i64, eps: Vec<u32>, pack: bool, work: &Pa
                 return Err(format!("多数集的音频编码是 {}，暂不支持统一；请分开下载", t.acodec.as_deref().unwrap_or("")));
             }
             let parts: Vec<String> = odd.iter().map(|&i| format!("第{}集（{}）", plans[i].0, specs[i].diff(&t))).collect();
+            if !force && odd.iter().any(|&i| !specs[i].video_eq(&t)) {
+                status.lock().unwrap().suggest_pack = true;
+                return Err(format!(
+                    "{} 的画面尺寸或编码和其他集不同（常见于横屏竖屏混排），合并要整段重新编码，在你的服务器上可能要很久。建议改用「分集打包」，每集原样保存、几分钟就好",
+                    parts.join("、")
+                ));
+            }
             status.lock().unwrap().note = Some(format!("{} 与其他集规格不同，会单独转码统一，其余集无损", parts.join("、")));
         }
         (Some(t), odd)
@@ -528,7 +565,7 @@ async fn fetch_jobs(jobs: &[(String, PathBuf)], status: Option<&Arc<Mutex<Status
 }
 
 async fn ffmpeg(dir: &Path, args: &[&str]) -> Result<(), String> {
-    let out = tokio::process::Command::new("ffmpeg")
+    let out = tokio::process::Command::new("ffmpeg").kill_on_drop(true)
         .current_dir(dir)
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
         .args(args)
@@ -619,7 +656,7 @@ impl Spec {
 }
 
 async fn probe_spec(file: &Path) -> Result<Spec, String> {
-    let out = tokio::process::Command::new("ffprobe")
+    let out = tokio::process::Command::new("ffprobe").kill_on_drop(true)
         .args(["-v", "error", "-allowed_extensions", "ALL", "-protocol_whitelist", "file,crypto"])
         .args(["-show_entries", "stream=codec_type,codec_name,profile,width,height,pix_fmt,sample_rate,channels", "-of", "json"])
         .arg(file)

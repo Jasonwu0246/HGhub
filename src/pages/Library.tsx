@@ -49,6 +49,8 @@ export default function Library({ active }: { active: boolean }) {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  /** 有几页没拉到：不写缓存，提示用户点「刷新」重试 */
+  const [missing, setMissing] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const started = useRef(false);
   const runId = useRef(0);
@@ -58,6 +60,8 @@ export default function Library({ active }: { active: boolean }) {
     const my = ++runId.current;
     setLoading(true);
     setError("");
+    setMissing(0);
+    let failed = 0;
     const seen = new Set<number>();
     const all: Lite[] = [];
     const add = (list: VideoCard[]) => {
@@ -81,13 +85,15 @@ export default function Library({ active }: { active: boolean }) {
             const r = await api.feed(p, PAGE_SIZE);
             add(r?.items || []);
           } catch {
-            /* 单页失败不影响其它页；下次打开会重新拉 */
+            failed++; /* 单页失败不影响其它页；整份列表不进缓存，下次打开会重新拉 */
           }
         }
       };
       await Promise.all(Array.from({ length: CONCURRENCY }, worker));
       if (my !== runId.current) return;
-      if (all.length) writeCache(all);
+      // 只有全部页都拉到才缓存，否则缺的剧会在缓存有效期内一直缺
+      if (all.length && !failed) writeCache(all);
+      setMissing(failed);
       // 边到边追加时前面总是第 1 页的剧；全部到齐后，若用户还没往下翻就整体重新洗牌
       if ((scrollRef.current?.scrollTop ?? 0) < 40) setItems(shuffle(all));
       else setItems((prev) => (prev.length === all.length ? prev : [...prev, ...shuffle(all.filter((v) => !prev.some((p) => p.id === v.id)))]));
@@ -135,7 +141,9 @@ export default function Library({ active }: { active: boolean }) {
         <div className="min-w-0">
           <div className="text-[20px] font-bold text-on leading-tight">剧库</div>
           <div className="text-[11px] text-mut mt-0.5">
-            {loading ? `加载中… ${items.length}${total ? ` / ${total}` : ""}` : `共 ${items.length} 部 · 随机排列`}
+            {loading ? `加载中… ${items.length}${total ? ` / ${total}` : ""}`
+              : missing ? `共 ${items.length} 部 · 有 ${missing} 页没加载到，点「刷新」重试`
+              : `共 ${items.length} 部 · 随机排列`}
           </div>
         </div>
         <button onClick={reshuffle} disabled={!items.length}

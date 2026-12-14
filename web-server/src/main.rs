@@ -115,6 +115,7 @@ async fn main() {
         .route("/api/media-stats", get(media_stats))
         .route("/api/download/start", post(download_start))
         .route("/api/download/status/{job}", get(download_status))
+        .route("/api/download/cancel/{job}", post(download_cancel))
         .route("/download/{job}", get(download_file))
         .route("/logout", post(logout))
         .fallback_service(spa)
@@ -308,14 +309,20 @@ struct DownloadReq {
     eps: Option<Vec<u32>>,
     /// 分集打包成 zip（每集一个 MP4，不合并、不转码）
     pack: Option<bool>,
+    /// 合并时即使要重新编码画面也照做（很慢）
+    force: Option<bool>,
 }
 
 async fn download_start(State(app): State<Arc<App>>, Json(r): Json<DownloadReq>) -> Response {
     let eps = r.eps.unwrap_or_default().into_iter().chain(r.ep).collect();
-    match app.downloads.start(app.clone(), r.id, eps, r.pack.unwrap_or(false)) {
+    match app.downloads.start(app.clone(), r.id, eps, r.pack.unwrap_or(false), r.force.unwrap_or(false)) {
         Ok(job) => Json(json!({ "job": job })).into_response(),
         Err(e) => err_response(e),
     }
+}
+
+async fn download_cancel(State(app): State<Arc<App>>, Path(job): Path<String>) -> Response {
+    Json(json!({ "cancelled": app.downloads.cancel(&job) })).into_response()
 }
 
 async fn download_status(State(app): State<Arc<App>>, Path(job): Path<String>) -> Response {
